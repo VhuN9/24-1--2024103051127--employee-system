@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head><title>员工列表</title></head>
+<body>
+    <h2>欢迎, {{ current_user }}</h2>
+    
+    <h3>添加新员工</h3>
+    <form method="POST" action="/add_employee">
+        姓名: <input type="text" name="name" required>
+        部门: <input type="text" name="department" required>
+        职位: <input type="text" name="position" required>
+        <button type="submit">添加</button>
+    </form>
+
+    <h3>员工列表 (数据来自 MongoDB)</h3>
+    <table border="1">
+        <tr>
+            <th>ID</th>
+            <th>姓名</th>
+            <th>部门</th>
+            <th>职位</th>
+        </tr>
+        {% for emp in employees %}
+        <tr>
+            <td>{{ emp._id }}</td>
+            <td>{{ emp.name }}</td>
+            <td>{{ emp.department }}</td>
+            <td>{{ emp.position }}</td>
+        </tr>
+        {% endfor %}
+    </table>
+</body>
+</html>
