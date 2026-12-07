@@ -371,6 +371,7 @@
                 员工管理系统
             </div>
             <div class="top-actions">
+                <a class="link-btn" href="/recycle">回收站</a>
                 <a class="link-btn" href="/reconcile">两库对账</a>
                 <div class="user-chip">当前登录：{{ current_user }}</div>
             </div>
@@ -432,20 +433,22 @@
                                 <th>人数</th>
                                 <th>平均薪资</th>
                                 <th>最高薪资</th>
+                                <th>最低薪资</th>
                             </tr>
                         </thead>
                         <tbody>
-                            <!-- dept_stats 每项：{_id: 部门名, count, avg_salary, max_salary} -->
+                            <!-- dept_stats 每项：{_id: 部门名, count, avg_salary, max_salary, min_salary}，按人数降序 -->
                             {% for s in dept_stats %}
                             <tr>
                                 <td>{{ s._id or '未填写' }}</td>
                                 <td>{{ s.count }}</td>
                                 <td>{{ '%.2f'|format(s.avg_salary or 0) }}</td>
                                 <td>{{ '%.2f'|format(s.max_salary or 0) }}</td>
+                                <td>{{ '%.2f'|format(s.min_salary or 0) }}</td>
                             </tr>
                             {% else %}
                             <tr>
-                                <td class="empty" colspan="4">暂无统计数据</td>
+                                <td class="empty" colspan="5">暂无统计数据</td>
                             </tr>
                             {% endfor %}
                         </tbody>

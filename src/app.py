@@ -108,6 +108,7 @@ def sync_to_mongo():
            CREATE_EMPLOYEE —— 幂等 upsert 完整员工文档（skills 已是数组）；
            UPDATE_SALARY   —— 更新对应文档的 salary 字段；
            DELETE_EMPLOYEE —— 给对应文档打上 is_deleted=1（软删除，不删文档）；
+           RESTORE_EMPLOYEE—— 把对应文档的 is_deleted 恢复为 0；
       3. 同步成功后把该事件标记为 'DONE'，并统一提交事务；
       4. 任一步骤异常则整体回滚，事件保持 PENDING，等待下次重试。
     """
@@ -143,6 +144,12 @@ def sync_to_mongo():
                     mongo_col.update_one(
                         {"_id": payload["id"]},
                         {"$set": {"is_deleted": 1}}
+                    )
+                elif event_type == 'RESTORE_EMPLOYEE':
+                    # 恢复：把删除标记改回 0，文档本身一直保留在派生库中
+                    mongo_col.update_one(
+                        {"_id": payload["id"]},
+                        {"$set": {"is_deleted": 0}}
                     )
                 elif event_type == 'UPDATE_SALARY':
                     # 改薪：同步最新薪资到派生库，供列表与部门统计使用
@@ -258,7 +265,7 @@ def index():
     # -----------------------------------------------------------------------
     # F6 部门统计 —— MongoDB 聚合管道
     # -----------------------------------------------------------------------
-    # 读派生库的聚合管道一次性算出「每个部门的人数 / 平均薪资 / 最高薪资」，
+    # 读派生库的聚合管道一次性算出「每个部门的人数 / 平均 / 最高 / 最低薪资」，
     # 避免把全部文档拉回 Python 再遍历计算（数据量大时会爆内存）。
     # 管道各阶段含义：
     #   $match    —— 先过滤掉 is_deleted=1 的软删除文档，只算活跃员工；
@@ -266,7 +273,8 @@ def index():
     #                  $sum:1    → 该部门人数；
     #                  $avg      → 该部门平均薪资；
     #                  $max      → 该部门最高薪资；
-    #   $sort     —— 按部门名字典序排序，前端展示更直观。
+    #                  $min      → 该部门最低薪资（F6 要求）；
+    #   $sort     —— 按人数降序排列，人数相同再按部门名升序（F6 要求）。
     # -----------------------------------------------------------------------
     dept_stats = list(mongo_col.aggregate([
         {"$match": {"is_deleted": {"$ne": 1}}},
@@ -275,8 +283,9 @@ def index():
             "count": {"$sum": 1},
             "avg_salary": {"$avg": "$salary"},
             "max_salary": {"$max": "$salary"},
+            "min_salary": {"$min": "$salary"},
         }},
-        {"$sort": {"_id": 1}},
+        {"$sort": {"count": -1, "_id": 1}},
     ]))
 
     # 部门下拉框的候选值（来自派生库中未删除的数据）
@@ -528,40 +537,95 @@ def delete_employee(emp_id):
     return redirect_to_list(department, page)
 
 
+@app.route('/recycle')
+def recycle():
+    """F5：回收站。
+
+    软删除的员工不会真正消失，只是 is_deleted=1。
+    这里从派生库单独查出这些文档，提供「恢复」入口，
+    既满足「删除后列表消失、数据仍保留」，又满足「可恢复」。
+    """
+    if 'name' not in session:
+        return redirect('/login')
+
+    mongo_col = get_mongo_col()
+    employees = list(mongo_col.find({"is_deleted": 1}).sort("emp_no", 1))
+    return render_template('recycle.html', employees=employees, current_user=session['name'])
+
+
+@app.route('/restore_employee/<int:emp_id>', methods=['POST'])
+def restore_employee(emp_id):
+    """F5：恢复员工（软删除的反向操作）。
+
+    与删除完全对称：
+      1. 把 MySQL employees 表中该员工的 is_deleted 改回 0；
+      2. 同一事务内写入 RESTORE_EMPLOYEE 事件；
+      3. 提交后同步，把 MongoDB 文档的 is_deleted 也恢复为 0。
+    恢复后该员工会重新出现在员工列表中。
+    """
+    if 'name' not in session:
+        return redirect('/login')
+
+    conn = get_mysql_conn()
+    try:
+        with conn.cursor() as cursor:
+            # 1. 权威库恢复：标记位改回 0
+            cursor.execute("UPDATE employees SET is_deleted = 0 WHERE id = %s", (emp_id,))
+
+            # 2. 同一事务内写 outbox 事件
+            payload = {"id": emp_id, "is_deleted": 0}
+            outbox_sql = "INSERT INTO outbox (event_type, payload, status) VALUES (%s, %s, %s)"
+            cursor.execute(outbox_sql, ('RESTORE_EMPLOYEE', json.dumps(payload), 'PENDING'))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return f"恢复失败: {e}"
+    finally:
+        conn.close()
+
+    # 3. 同步到 MongoDB
+    sync_to_mongo()
+    return redirect('/recycle')
+
+
 @app.route('/reconcile')
 def reconcile():
     """F7：两库对账。
 
     对比 MySQL（权威库）与 MongoDB（派生库）中「未删除」员工：
       - 员工总数、薪资总和是否一致；
-      - 逐条比对差异：MongoDB 缺失、MySQL 缺失、薪资不一致；
+      - 逐条比对差异：MongoDB 缺失、MySQL 缺失、薪资不一致、状态不一致；
     差异清单会渲染到页面；无差异则显示对账成功。
     """
     if 'name' not in session:
         return redirect('/login')
 
-    # ---- MySQL 权威库：总人数、薪资总和、明细 ----
+    # ---- MySQL 权威库：明细与汇总 ----
+    # 注意：明细查询不能带 is_deleted=0 过滤，否则「一边删了、一边没删」
+    # 的状态差异就永远发现不了；总数/薪资总和仍只统计未删除员工。
     conn = get_mysql_conn()
     try:
         with conn.cursor() as cursor:
             cursor.execute(
-                "SELECT id, emp_no, name, salary FROM employees WHERE is_deleted = 0"
+                "SELECT id, emp_no, name, salary, is_deleted FROM employees"
             )
-            mysql_rows = cursor.fetchall()
+            mysql_all = cursor.fetchall()
     finally:
         conn.close()
 
-    mysql_map = {row['id']: row for row in mysql_rows}
-    mysql_count = len(mysql_rows)
-    mysql_total = sum((row['salary'] for row in mysql_rows), Decimal('0'))
+    mysql_map = {row['id']: row for row in mysql_all}
+    mysql_active = [row for row in mysql_all if row['is_deleted'] == 0]
+    mysql_count = len(mysql_active)
+    mysql_total = sum((row['salary'] for row in mysql_active), Decimal('0'))
 
-    # ---- MongoDB 派生库：总人数、薪资总和（聚合管道）、明细 ----
+    # ---- MongoDB 派生库：总人数、薪资总和（聚合管道）、全量明细 ----
     mongo_col = get_mongo_col()
-    mongo_rows = list(mongo_col.find(
-        {"is_deleted": {"$ne": 1}},
-        {"emp_no": 1, "name": 1, "salary": 1}
+    # 明细同样不做删除过滤，用于比对两库的 is_deleted 状态
+    mongo_all = list(mongo_col.find(
+        {},
+        {"emp_no": 1, "name": 1, "salary": 1, "is_deleted": 1}
     ))
-    mongo_map = {doc['_id']: doc for doc in mongo_rows}
+    mongo_map = {doc['_id']: doc for doc in mongo_all}
 
     agg = list(mongo_col.aggregate([
         {"$match": {"is_deleted": {"$ne": 1}}},
@@ -574,7 +638,7 @@ def reconcile():
     mongo_count = agg[0]['count'] if agg else 0
     mongo_total = Decimal(str(round(agg[0]['total_salary'], 2))) if agg else Decimal('0')
 
-    # ---- 逐条比对，生成差异清单 ----
+    # ---- 逐条比对，生成差异清单（含状态差异） ----
     diffs = []
     for emp_id, row in mysql_map.items():
         doc = mongo_map.get(emp_id)
@@ -585,8 +649,11 @@ def reconcile():
                 "name": row['name'],
                 "mysql_salary": row['salary'],
                 "mongo_salary": None,
+                "mysql_status": "已删除" if row['is_deleted'] else "正常",
+                "mongo_status": "-",
             })
             continue
+
         mongo_salary = Decimal(str(round(doc.get('salary') or 0, 2)))
         if row['salary'] != mongo_salary:
             diffs.append({
@@ -595,6 +662,22 @@ def reconcile():
                 "name": row['name'],
                 "mysql_salary": row['salary'],
                 "mongo_salary": mongo_salary,
+                "mysql_status": "已删除" if row['is_deleted'] else "正常",
+                "mongo_status": "已删除" if doc.get('is_deleted') else "正常",
+            })
+
+        # 状态差异：MySQL 的 is_deleted 与 MongoDB 的 is_deleted 不等
+        mysql_deleted = 1 if row['is_deleted'] else 0
+        mongo_deleted = 1 if doc.get('is_deleted') else 0
+        if mysql_deleted != mongo_deleted:
+            diffs.append({
+                "type": "状态不一致",
+                "emp_no": row['emp_no'],
+                "name": row['name'],
+                "mysql_salary": row['salary'],
+                "mongo_salary": mongo_salary,
+                "mysql_status": "已删除" if mysql_deleted else "正常",
+                "mongo_status": "已删除" if mongo_deleted else "正常",
             })
 
     for emp_id, doc in mongo_map.items():
@@ -605,6 +688,8 @@ def reconcile():
                 "name": doc.get('name') or '-',
                 "mysql_salary": None,
                 "mongo_salary": Decimal(str(round(doc.get('salary') or 0, 2))),
+                "mysql_status": "-",
+                "mongo_status": "已删除" if doc.get('is_deleted') else "正常",
             })
 
     consistent = (
