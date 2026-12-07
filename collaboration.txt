@@ -1,0 +1,16 @@
+GitHub 团队协作测试 —— 协作者 B 提交
+========================================
+
+协作者：CF66653
+邮箱：3128924273@qq.com
+仓库拥有者（A）：VhuN9
+仓库：https://github.com/VhuN9/24-1--2024103051127--employee-system
+
+本次提交目的：
+1. 验证协作者 B 可以克隆 A 的仓库；
+2. 验证 B 在独立 feature 分支上开发并提交；
+3. 验证 B 可以 Push 到远程并发起 Pull Request；
+4. 由 A 审核并 Merge 后，双方同步 main 主分支。
+
+协作流程：
+Clone -> Branch -> Add -> Commit -> Push -> Pull Request -> Merge -> Pull
