@@ -1,33 +1,533 @@
 <!DOCTYPE html>
-<html>
-<head><title>员工列表</title></head>
-<body>
-    <h2>欢迎, {{ current_user }}</h2>
-    
-    <h3>添加新员工</h3>
-    <form method="POST" action="/add_employee">
-        姓名: <input type="text" name="name" required>
-        部门: <input type="text" name="department" required>
-        职位: <input type="text" name="position" required>
-        <button type="submit">添加</button>
-    </form>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>员工管理系统</title>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --primary-dark: #1d4ed8;
+            --text: #111827;
+            --muted: #6b7280;
+            --border: #e5e7eb;
+            --bg: #f4f6fb;
+            --card: #ffffff;
+            --radius: 12px;
+        }
 
-    <h3>员工列表 (数据来自 MongoDB)</h3>
-    <table border="1">
-        <tr>
-            <th>ID</th>
-            <th>姓名</th>
-            <th>部门</th>
-            <th>职位</th>
-        </tr>
-        {% for emp in employees %}
-        <tr>
-            <td>{{ emp._id }}</td>
-            <td>{{ emp.name }}</td>
-            <td>{{ emp.department }}</td>
-            <td>{{ emp.position }}</td>
-        </tr>
-        {% endfor %}
-    </table>
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+            color: var(--text);
+            background: linear-gradient(180deg, #eef2f9 0%, var(--bg) 40%);
+            display: flex;
+            justify-content: center;
+            padding: 40px 20px;
+        }
+
+        .page { width: 100%; max-width: 1180px; }
+
+        /* ---------- 顶部栏 ---------- */
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        .brand-logo {
+            width: 34px;
+            height: 34px;
+            border-radius: 9px;
+            background: linear-gradient(135deg, #3b82f6, #2563eb);
+            color: #fff;
+            font-size: 14px;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 4px 10px rgba(37, 99, 235, .25);
+        }
+
+        .top-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .link-btn {
+            font-size: 14px;
+            font-weight: 500;
+            color: var(--primary);
+            text-decoration: none;
+            background: var(--card);
+            border: 1px solid var(--border);
+            padding: 8px 14px;
+            border-radius: 999px;
+            transition: background .2s, border-color .2s;
+        }
+
+        .link-btn:hover { background: #eff6ff; border-color: #bfdbfe; }
+
+        .user-chip {
+            font-size: 14px;
+            color: var(--muted);
+            background: var(--card);
+            border: 1px solid var(--border);
+            padding: 8px 14px;
+            border-radius: 999px;
+        }
+
+        /* ---------- 卡片 ---------- */
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            box-shadow: 0 10px 30px rgba(17, 24, 39, .06);
+            padding: 28px;
+        }
+
+        .section + .section {
+            margin-top: 32px;
+            padding-top: 28px;
+            border-top: 1px solid var(--border);
+        }
+
+        .section-title {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin: 0 0 16px;
+            font-size: 17px;
+            font-weight: 600;
+        }
+
+        .badge {
+            font-size: 12px;
+            font-weight: 500;
+            color: #1d4ed8;
+            background: #eff6ff;
+            border: 1px solid #dbeafe;
+            padding: 4px 10px;
+            border-radius: 999px;
+        }
+
+        /* ---------- 表单 ---------- */
+        .employee-form {
+            display: flex;
+            gap: 16px;
+            flex-wrap: wrap;
+            align-items: flex-end;
+        }
+
+        .field {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            flex: 1 1 150px;
+        }
+
+        .field label {
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--muted);
+        }
+
+        .field input {
+            padding: 10px 12px;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            font-size: 14px;
+            font-family: inherit;
+            color: var(--text);
+            background: #fbfcfe;
+            outline: none;
+            transition: border-color .2s, box-shadow .2s;
+        }
+
+        .field input:focus {
+            border-color: var(--primary);
+            background: #fff;
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, .14);
+        }
+
+        .btn-primary {
+            padding: 10px 26px;
+            font-size: 14px;
+            font-weight: 600;
+            font-family: inherit;
+            color: #fff;
+            background: var(--primary);
+            border: none;
+            border-radius: 9px;
+            cursor: pointer;
+            box-shadow: 0 4px 12px rgba(37, 99, 235, .28);
+            transition: background .2s, transform .15s, box-shadow .2s;
+        }
+
+        .btn-primary:hover {
+            background: var(--primary-dark);
+            box-shadow: 0 6px 16px rgba(37, 99, 235, .35);
+        }
+
+        .btn-primary:active { transform: translateY(1px); }
+
+        /* ---------- 筛选工具栏 ---------- */
+        .filter-form {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
+        }
+
+        .select {
+            padding: 9px 12px;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            font-size: 14px;
+            font-family: inherit;
+            color: var(--text);
+            background: #fbfcfe;
+            outline: none;
+        }
+
+        .select:focus {
+            border-color: var(--primary);
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, .14);
+        }
+
+        .btn-ghost {
+            padding: 9px 16px;
+            font-size: 13px;
+            font-weight: 600;
+            font-family: inherit;
+            color: var(--primary);
+            background: #fff;
+            border: 1px solid #bfdbfe;
+            border-radius: 9px;
+            cursor: pointer;
+            transition: background .2s;
+        }
+
+        .btn-ghost:hover { background: #eff6ff; }
+
+        .btn-danger {
+            padding: 9px 16px;
+            font-size: 13px;
+            font-weight: 600;
+            font-family: inherit;
+            color: #dc2626;
+            background: #fff;
+            border: 1px solid #fecaca;
+            border-radius: 9px;
+            cursor: pointer;
+            transition: background .2s;
+        }
+
+        .btn-danger:hover { background: #fef2f2; }
+
+        .btn-link {
+            font-size: 13px;
+            color: var(--muted);
+            text-decoration: none;
+        }
+
+        .btn-link:hover { color: var(--primary); }
+
+        /* ---------- 表格 ---------- */
+        .table-wrap {
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            overflow-x: auto;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 14px;
+        }
+
+        .list-table { min-width: 900px; }
+
+        thead th {
+            background: #f8fafc;
+            color: #374151;
+            font-weight: 600;
+            text-align: left;
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+
+        tbody td {
+            padding: 11px 16px;
+            border-bottom: 1px solid #f1f3f7;
+            color: #374151;
+            vertical-align: middle;
+        }
+
+        tbody tr:nth-child(even) { background: #f9fafc; }
+        tbody tr:hover { background: #eff6ff; }
+        tbody tr:last-child td { border-bottom: none; }
+
+        .empty {
+            text-align: center;
+            color: var(--muted);
+            padding: 28px 16px;
+        }
+
+        /* ---------- 行内操作 ---------- */
+        .row-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            white-space: nowrap;
+        }
+
+        .salary-form {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .salary-form input {
+            width: 96px;
+            padding: 8px 10px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-size: 13px;
+            font-family: inherit;
+            outline: none;
+        }
+
+        .salary-form input:focus {
+            border-color: var(--primary);
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, .14);
+        }
+
+        /* ---------- 分页 ---------- */
+        .pagination {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-top: 16px;
+            font-size: 13px;
+            color: var(--muted);
+        }
+
+        .page-nav { display: flex; gap: 8px; }
+
+        .page-btn {
+            padding: 8px 14px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: #fff;
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 500;
+            transition: border-color .2s, color .2s;
+        }
+
+        .page-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+        .page-btn.disabled {
+            opacity: .45;
+            pointer-events: none;
+        }
+
+        /* ---------- 响应式 ---------- */
+        @media (max-width: 640px) {
+            body { padding: 24px 12px; }
+            .card { padding: 20px; }
+            .employee-form { flex-direction: column; align-items: stretch; }
+            .btn-primary { width: 100%; }
+        }
+    </style>
+</head>
+<body>
+    <div class="page">
+        <header class="topbar">
+            <div class="brand">
+                <span class="brand-logo">EMS</span>
+                员工管理系统
+            </div>
+            <div class="top-actions">
+                <a class="link-btn" href="/reconcile">两库对账</a>
+                <div class="user-chip">当前登录：{{ current_user }}</div>
+            </div>
+        </header>
+
+        <main class="card">
+            <!-- 新增员工 -->
+            <section class="section">
+                <h2 class="section-title">
+                    添加新员工
+                    <span class="badge">工号自动生成 · 技能仅存于 MongoDB</span>
+                </h2>
+                <form class="employee-form" method="POST" action="/add_employee">
+                    <div class="field">
+                        <label for="name">姓名</label>
+                        <input type="text" id="name" name="name" placeholder="请输入姓名" required>
+                    </div>
+                    <div class="field">
+                        <label for="department">部门</label>
+                        <input type="text" id="department" name="department" placeholder="请输入部门" required>
+                    </div>
+                    <div class="field">
+                        <label for="position">职位</label>
+                        <input type="text" id="position" name="position" placeholder="请输入职位" required>
+                    </div>
+                    <div class="field">
+                        <label for="salary">薪资</label>
+                        <input type="number" id="salary" name="salary" step="0.01" min="0" placeholder="如 8000.00" required>
+                    </div>
+                    <div class="field" style="flex: 2 1 220px;">
+                        <label for="skills">技能（逗号分隔）</label>
+                        <input type="text" id="skills" name="skills" placeholder="如：Python, MySQL, 沟通">
+                    </div>
+                    <button class="btn-primary" type="submit">添加员工</button>
+                </form>
+            </section>
+
+            <!-- 部门统计（MongoDB 聚合管道） -->
+            <section class="section">
+                <h2 class="section-title">
+                    部门统计
+                    <span class="badge">MongoDB 聚合管道</span>
+                </h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>部门</th>
+                                <th>人数</th>
+                                <th>平均薪资</th>
+                                <th>最高薪资</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for s in dept_stats %}
+                            <tr>
+                                <td>{{ s._id or '未填写' }}</td>
+                                <td>{{ s.count }}</td>
+                                <td>{{ '%.2f'|format(s.avg_salary or 0) }}</td>
+                                <td>{{ '%.2f'|format(s.max_salary or 0) }}</td>
+                            </tr>
+                            {% else %}
+                            <tr>
+                                <td class="empty" colspan="4">暂无统计数据</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- 员工列表 -->
+            <section class="section">
+                <h2 class="section-title">
+                    员工列表
+                    <span class="badge">共 {{ total }} 人 · 数据来自 MongoDB</span>
+                </h2>
+
+                <form class="filter-form" method="GET" action="/">
+                    <select class="select" name="department">
+                        <option value="">全部部门</option>
+                        {% for d in departments %}
+                        <option value="{{ d }}" {% if d == department %}selected{% endif %}>{{ d }}</option>
+                        {% endfor %}
+                    </select>
+                    <button class="btn-ghost" type="submit">筛选</button>
+                    {% if department %}
+                    <a class="btn-link" href="/">清除筛选</a>
+                    {% endif %}
+                </form>
+
+                <div class="table-wrap">
+                    <table class="list-table">
+                        <thead>
+                            <tr>
+                                <th>工号</th>
+                                <th>姓名</th>
+                                <th>部门</th>
+                                <th>职位</th>
+                                <th>薪资</th>
+                                <th>技能</th>
+                                <th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for emp in employees %}
+                            <tr>
+                                <td>{{ emp.emp_no or '-' }}</td>
+                                <td>{{ emp.name }}</td>
+                                <td>{{ emp.department }}</td>
+                                <td>{{ emp.position }}</td>
+                                <td>{{ '%.2f'|format(emp.salary or 0) }}</td>
+                                <td>{{ emp.skills|join('、') if emp.skills else '—' }}</td>
+                                <td>
+                                    <div class="row-actions">
+                                        <form class="salary-form" method="POST" action="/update_salary/{{ emp._id }}">
+                                            <input type="hidden" name="department" value="{{ department }}">
+                                            <input type="hidden" name="page" value="{{ page }}">
+                                            <input type="number" name="new_salary" step="0.01" min="0"
+                                                   value="{{ '%.2f'|format(emp.salary or 0) }}" required>
+                                            <button class="btn-ghost" type="submit">修改</button>
+                                        </form>
+                                        <form method="POST" action="/delete_employee/{{ emp._id }}"
+                                              onsubmit="return confirm('确认删除该员工？');">
+                                            <input type="hidden" name="department" value="{{ department }}">
+                                            <input type="hidden" name="page" value="{{ page }}">
+                                            <button class="btn-danger" type="submit">删除</button>
+                                        </form>
+                                    </div>
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr>
+                                <td class="empty" colspan="7">暂无员工数据</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="pagination">
+                    <span>第 {{ page }} / {{ total_pages }} 页，每页 {{ per_page }} 条</span>
+                    <div class="page-nav">
+                        {% if page > 1 %}
+                        <a class="page-btn" href="/?page={{ page - 1 }}{% if department %}&department={{ department|urlencode }}{% endif %}">上一页</a>
+                        {% else %}
+                        <span class="page-btn disabled">上一页</span>
+                        {% endif %}
+                        {% if page < total_pages %}
+                        <a class="page-btn" href="/?page={{ page + 1 }}{% if department %}&department={{ department|urlencode }}{% endif %}">下一页</a>
+                        {% else %}
+                        <span class="page-btn disabled">下一页</span>
+                        {% endif %}
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
 </body>
 </html>

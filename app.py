@@ -1,104 +1,494 @@
-from flask import Flask, render_template, request, redirect, session
+from flask import Flask, render_template, request, redirect, session, url_for
 import pymysql
 import pymongo
 import json
+import math
+import time
+from decimal import Decimal, InvalidOperation
+
+# =============================================================================
+# 架构说明（MySQL 权威库 + MongoDB 派生库 + Outbox 模式）：
+#   1. 所有写操作（新增 / 改薪 / 软删除）只写 MySQL，并把事件写入 outbox 表，
+#      业务数据与事件在同一个本地事务中提交，保证不丢事件；
+#   2. sync_to_mongo() 读取 outbox 中 status='PENDING' 的事件，
+#      按事件类型同步到 MongoDB（文档库支持 skills 这样的弹性字段）；
+#   3. 列表、部门统计等读操作直接走 MongoDB（读写分离）；
+#   4. /reconcile 提供两库对账，校验员工总数与薪资总和是否一致。
+# =============================================================================
 
 app = Flask(__name__)
+# session 用于保存登录用户名，secret_key 是 Flask 签名 Cookie 所需的密钥
 app.secret_key = 'super_secret_key_for_demo'
+
+PER_PAGE = 20  # F1：列表每页展示条数
+
 
 # ================= 数据库配置 =================
 
 def get_mysql_conn():
+    """创建并返回一个 MySQL 连接（权威业务库）。
+
+    说明：
+      - autocommit=False：关闭自动提交，由调用方显式 commit/rollback，
+        这样才能把「业务写入」和「写 outbox 事件」放在同一个事务里；
+      - cursorclass=DictCursor：查询结果以字典形式返回，方便按键名取值。
+    """
     return pymysql.connect(
         host='localhost', user='root', password='123456', 
         database='employee_db', autocommit=False, 
         cursorclass=pymysql.cursors.DictCursor
     )
 
-def get_mongo_col():
-    client = pymongo.MongoClient("mongodb://localhost:27017/")
-    db = client["employee_mongo"]
-    return db["employees"]
 
-# ================= 核心逻辑：同步到 Mongo =================
+def get_mongo_col():
+    """创建并返回 MongoDB 中存放员工文档的集合对象。
+
+    PyMongo 的连接是惰性的（首次操作时才真正建立连接），
+    因此这里创建客户端不会立即报错，适合在每次请求中按需调用。
+    """
+    client = pymongo.MongoClient("mongodb://localhost:27017/")
+    db = client["employee_mongo"]        # 数据库：employee_mongo
+    return db["employees"]               # 集合：employees
+
+
+def redirect_to_list(department='', page=1):
+    """返回列表页，并尽量保留当前的部门筛选与页码。
+
+    只有非空 / 非首页参数才会拼进 URL，避免出现 ?department=&page=1 这种噪音。
+    """
+    params = {}
+    if department:
+        params['department'] = department
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    if page > 1:
+        params['page'] = page
+    return redirect(url_for('index', **params))
+
+
+# ================= 核心逻辑：Outbox 同步到 Mongo =================
 def sync_to_mongo():
+    """Outbox 同步任务：把 MySQL 中待处理的事件搬运到 MongoDB。
+
+    流程：
+      1. 查询 outbox 表中所有 status='PENDING' 的事件；
+      2. 按 event_type 分别处理：
+           CREATE_EMPLOYEE —— 幂等 upsert 完整员工文档（skills 已是数组）；
+           UPDATE_SALARY   —— 更新对应文档的 salary 字段；
+           DELETE_EMPLOYEE —— 给对应文档打上 is_deleted=1（软删除，不删文档）；
+      3. 同步成功后把该事件标记为 'DONE'，并统一提交事务；
+      4. 任一步骤异常则整体回滚，事件保持 PENDING，等待下次重试。
+    """
     print(">>> 开始执行 Outbox 同步任务...")
-    conn = get_mysql_conn()
-    mongo_col = get_mongo_col()
+    conn = get_mysql_conn()              # 同步过程使用的 MySQL 连接（同一事务）
+    mongo_col = get_mongo_col()          # 目标 MongoDB 集合
     try:
         with conn.cursor() as cursor:
-            # 查待处理的事件
+            # 查待处理的事件（只捞 PENDING，已 DONE 的事件不会被重复处理）
             cursor.execute("SELECT * FROM outbox WHERE status = 'PENDING'")
             events = cursor.fetchall()
             
             for event in events:
+                # payload 在库中可能是 JSON 字符串，解析成字典后再使用
                 payload = json.loads(event['payload']) if isinstance(event['payload'], str) else event['payload']
-                # 核心考点：幂等 Upsert。以 MySQL 的 id 作为 MongoDB 的 _id
-                mongo_col.update_one(
-                    {"_id": payload["id"]}, 
-                    {"$set": payload}, 
-                    upsert=True
-                )
-                # 标记为已完成
+                event_type = event['event_type']
+
+                if event_type == 'DELETE_EMPLOYEE':
+                    # 软删除：只更新标记位，不物理删除文档（文档不存在时也不新建）
+                    mongo_col.update_one(
+                        {"_id": payload["id"]},
+                        {"$set": {"is_deleted": 1}}
+                    )
+                elif event_type == 'UPDATE_SALARY':
+                    # 改薪：同步最新薪资到派生库，供列表与部门统计使用
+                    mongo_col.update_one(
+                        {"_id": payload["id"]},
+                        {"$set": {"salary": payload["salary"]}}
+                    )
+                else:
+                    # 核心考点：幂等 Upsert。以 MySQL 的 id 作为 MongoDB 的 _id
+                    # 已存在则更新字段（$set），不存在则插入（upsert=True），
+                    # 因此同一事件重复执行也不会产生重复文档。
+                    mongo_col.update_one(
+                        {"_id": payload["id"]}, 
+                        {"$set": payload}, 
+                        upsert=True
+                    )
+                # 标记为已完成：该事件此后不会再被本任务查询到
                 cursor.execute("UPDATE outbox SET status = 'DONE' WHERE id = %s", (event['id'],))
+            # 所有事件都同步成功后再统一提交，保证「Mongo 写入 + 状态更新」的一致性
             conn.commit()
     except Exception as e:
+        # 任一事件失败：回滚 MySQL 中的状态更新，事件保持 PENDING 以便重试；
+        # 由于处理逻辑都是幂等的，已写入 MongoDB 的部分不会造成脏数据。
         print(f"同步失败: {e}")
         conn.rollback()
     finally:
+        # 无论成功或失败都释放数据库连接
         conn.close()
     print(">>> 同步任务结束")
+
 
 # ================= 路由 =================
 @app.route('/login', methods=['GET', 'POST'])
 def login():
+    """登录页路由。
+
+    GET：渲染登录表单；
+    POST：从表单取姓名写入 session，然后跳转到首页；
+          不校验密码，仅用于演示「登录后可见员工列表」的会话控制。
+    """
     if request.method == 'POST':
+        # 将姓名存入 session，后续路由通过 session['name'] 判断是否已登录
         session['name'] = request.form['name']
         return redirect('/')
     return render_template('login.html')
 
+
 @app.route('/')
 def index():
+    """首页：员工列表（F1 分页 + 部门筛选 + 工号排序）与部门统计（F6）。
+
+    1. 未登录时重定向到登录页；
+    2. 读请求走 MongoDB（派生库），只查 is_deleted != 1 的文档（F5 软删除）；
+    3. 支持按 department 查询参数筛选、按 emp_no 升序排序，每页 PER_PAGE 条；
+    4. 部门统计使用 MongoDB 聚合管道，直接算出人数、平均薪资、最高薪资。
+    """
     if 'name' not in session:
         return redirect('/login')
-    
-    # 核心考点：读请求走 MongoDB（派生库）
+
+    department = request.args.get('department', '').strip()
+    page = request.args.get('page', 1, type=int)
+    if page < 1:
+        page = 1
+
     mongo_col = get_mongo_col()
-    employees = list(mongo_col.find({}))
-    return render_template('index.html', employees=employees, current_user=session['name'])
+
+    # ---- F1：筛选条件 + 分页查询（只查未删除）----
+    query = {"is_deleted": {"$ne": 1}}
+    if department:
+        query["department"] = department
+
+    total = mongo_col.count_documents(query)                       # 当前筛选下的总条数
+    total_pages = max(1, math.ceil(total / PER_PAGE))              # 总页数（至少 1 页）
+    if page > total_pages:
+        page = total_pages
+    employees = list(
+        mongo_col.find(query)
+        .sort("emp_no", 1)                                         # 按工号升序
+        .skip((page - 1) * PER_PAGE)
+        .limit(PER_PAGE)
+    )
+
+    # ---- F6：部门统计（聚合管道在数据库侧完成计算）----
+    dept_stats = list(mongo_col.aggregate([
+        {"$match": {"is_deleted": {"$ne": 1}}},
+        {"$group": {
+            "_id": "$department",
+            "count": {"$sum": 1},
+            "avg_salary": {"$avg": "$salary"},
+            "max_salary": {"$max": "$salary"},
+        }},
+        {"$sort": {"_id": 1}},
+    ]))
+
+    # 部门下拉框的候选值（来自派生库中未删除的数据）
+    departments = sorted(mongo_col.distinct("department", {"is_deleted": {"$ne": 1}}))
+
+    return render_template(
+        'index.html',
+        employees=employees,
+        dept_stats=dept_stats,
+        departments=departments,
+        department=department,
+        page=page,
+        total_pages=total_pages,
+        total=total,
+        per_page=PER_PAGE,
+        current_user=session['name'],
+    )
+
 
 @app.route('/add_employee', methods=['POST'])
 def add_employee():
-    name = request.form['name']
-    dept = request.form['department']
-    pos = request.form['position']
-    
+    """新增员工路由（写请求走 MySQL 权威库）。
+
+    处理要点：
+      1. 工号 emp_no 由系统自动生成：EMP + 毫秒时间戳；
+      2. 薪资必填且不能为负，存入 MySQL 的 salary 字段；
+      3. 技能输入为逗号分隔文本（支持中英文逗号），解析成列表后
+         只写入 outbox payload 与 MongoDB 文档（MySQL 不建技能列），
+         以此体现文档库的弹性字段；
+      4. 员工记录与 CREATE_EMPLOYEE 事件在同一事务内提交，再立即同步。
+    """
+    if 'name' not in session:
+        return redirect('/login')
+
+    # 基础字段
+    name = request.form['name'].strip()
+    dept = request.form['department'].strip()
+    pos = request.form['position'].strip()
+
+    # 薪资：必填，转换为 Decimal 后校验非负
+    try:
+        salary = Decimal(request.form['salary'].strip())
+    except (KeyError, InvalidOperation):
+        return "薪资格式不正确", 400
+    if salary < 0:
+        return "薪资不能为负数", 400
+
+    # 技能：逗号分隔（兼容中文逗号），拆分成数组，空项自动忽略
+    skills_raw = request.form.get('skills', '')
+    skills = [s.strip() for s in skills_raw.replace('，', ',').split(',') if s.strip()]
+
+    # 工号：EMP + 毫秒时间戳，例如 EMP1796615449123
+    emp_no = f"EMP{int(time.time() * 1000)}"
+
     conn = get_mysql_conn()
     try:
         with conn.cursor() as cursor:
-            # 1. 写入权威库 (MySQL)
-            sql = "INSERT INTO employees (name, department, position) VALUES (%s, %s, %s)"
-            cursor.execute(sql, (name, dept, pos))
-            emp_id = cursor.lastrowid
+            # 1. 写入权威库 (MySQL)：技能不进 MySQL，其余字段落库
+            sql = ("INSERT INTO employees (emp_no, name, department, position, salary) "
+                   "VALUES (%s, %s, %s, %s, %s)")
+            cursor.execute(sql, (emp_no, name, dept, pos, salary))
+            emp_id = cursor.lastrowid      # 获取刚插入记录的自增主键
             
             # 2. 写入 Outbox 表 (同一个本地事务中)
-            payload = {"id": emp_id, "name": name, "department": dept, "position": pos}
+            # payload 同时携带 MySQL 字段和 skills 数组，供 MongoDB 构造文档
+            payload = {
+                "id": emp_id,
+                "emp_no": emp_no,
+                "name": name,
+                "department": dept,
+                "position": pos,
+                "salary": float(salary),
+                "skills": skills,
+                "is_deleted": 0,
+            }
             outbox_sql = "INSERT INTO outbox (event_type, payload, status) VALUES (%s, %s, %s)"
             cursor.execute(outbox_sql, ('CREATE_EMPLOYEE', json.dumps(payload), 'PENDING'))
             
         # 3. 提交事务 (保证员工和事件同时落库)
         conn.commit()
     except Exception as e:
+        # 任一步失败：回滚事务，员工与事件都不会残留，避免两库数据不一致
         conn.rollback()
         return f"添加失败: {e}"
     finally:
+        # 释放数据库连接
         conn.close()
         
     # 4. 立即触发一次同步（实际生产中是后台 Worker，这里为了演示直接同步）
     sync_to_mongo()
     return redirect('/')
 
+
+@app.route('/update_salary/<int:emp_id>', methods=['POST'])
+def update_salary(emp_id):
+    """F4：修改薪资并留痕。
+
+    在一个本地事务内完成：
+      1. 读取修改前薪资（只允许操作未删除的员工）；
+      2. 更新 employees.salary；
+      3. 向 salary_history 插入一条记录（修改前薪资 / 修改后薪资 / 时间）；
+      4. 向 outbox 写入 UPDATE_SALARY 事件；
+    提交后同步到 MongoDB，随后回到列表页（保留筛选与页码）。
+    """
+    if 'name' not in session:
+        return redirect('/login')
+
+    department = request.form.get('department', '').strip()
+    page = request.form.get('page', '1')
+
+    # 校验新薪资
+    try:
+        new_salary = Decimal(request.form['new_salary'].strip())
+    except (KeyError, InvalidOperation):
+        return "薪资格式不正确", 400
+    if new_salary < 0:
+        return "薪资不能为负数", 400
+
+    conn = get_mysql_conn()
+    try:
+        with conn.cursor() as cursor:
+            # 查询修改前的薪资（加行锁，避免并发修改时留痕错乱）
+            cursor.execute(
+                "SELECT emp_no, salary FROM employees WHERE id = %s AND is_deleted = 0 FOR UPDATE",
+                (emp_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return "员工不存在或已删除"
+
+            old_salary = row['salary']
+            if old_salary == new_salary:
+                # 薪资未变化：不产生留痕和同步事件
+                return redirect_to_list(department, page)
+
+            # 1. 更新权威库薪资
+            cursor.execute("UPDATE employees SET salary = %s WHERE id = %s", (new_salary, emp_id))
+
+            # 2. 写入薪资变更留痕
+            history_sql = ("INSERT INTO salary_history (emp_id, emp_no, old_salary, new_salary) "
+                           "VALUES (%s, %s, %s, %s)")
+            cursor.execute(history_sql, (emp_id, row['emp_no'], old_salary, new_salary))
+
+            # 3. 写入 Outbox 事件（同一事务）
+            payload = {"id": emp_id, "emp_no": row['emp_no'], "salary": float(new_salary)}
+            outbox_sql = "INSERT INTO outbox (event_type, payload, status) VALUES (%s, %s, %s)"
+            cursor.execute(outbox_sql, ('UPDATE_SALARY', json.dumps(payload), 'PENDING'))
+
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return f"修改失败: {e}"
+    finally:
+        conn.close()
+
+    # 4. 同步到 MongoDB
+    sync_to_mongo()
+    return redirect_to_list(department, page)
+
+
+@app.route('/delete_employee/<int:emp_id>', methods=['POST'])
+def delete_employee(emp_id):
+    """F5：软删除员工。
+
+    不物理删除任何数据：
+      1. 把 MySQL employees 表中该员工的 is_deleted 置为 1；
+      2. 同一事务内写入 DELETE_EMPLOYEE 事件；
+      3. 提交后同步，把 MongoDB 文档也标记为 is_deleted=1；
+    列表查询已过滤 is_deleted=1，因此被软删除的员工不再展示。
+    """
+    if 'name' not in session:
+        return redirect('/login')
+
+    department = request.form.get('department', '').strip()
+    page = request.form.get('page', '1')
+
+    conn = get_mysql_conn()
+    try:
+        with conn.cursor() as cursor:
+            # 1. 权威库软删除：只更新标记位
+            cursor.execute("UPDATE employees SET is_deleted = 1 WHERE id = %s", (emp_id,))
+
+            # 2. 同一事务内写 outbox，payload 只需携带 id 与删除标记
+            payload = {"id": emp_id, "is_deleted": 1}
+            outbox_sql = "INSERT INTO outbox (event_type, payload, status) VALUES (%s, %s, %s)"
+            cursor.execute(outbox_sql, ('DELETE_EMPLOYEE', json.dumps(payload), 'PENDING'))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return f"删除失败: {e}"
+    finally:
+        conn.close()
+
+    # 3. 同步到 MongoDB
+    sync_to_mongo()
+    return redirect_to_list(department, page)
+
+
+@app.route('/reconcile')
+def reconcile():
+    """F7：两库对账。
+
+    对比 MySQL（权威库）与 MongoDB（派生库）中「未删除」员工：
+      - 员工总数、薪资总和是否一致；
+      - 逐条比对差异：MongoDB 缺失、MySQL 缺失、薪资不一致；
+    差异清单会渲染到页面；无差异则显示对账成功。
+    """
+    if 'name' not in session:
+        return redirect('/login')
+
+    # ---- MySQL 权威库：总人数、薪资总和、明细 ----
+    conn = get_mysql_conn()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, emp_no, name, salary FROM employees WHERE is_deleted = 0"
+            )
+            mysql_rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    mysql_map = {row['id']: row for row in mysql_rows}
+    mysql_count = len(mysql_rows)
+    mysql_total = sum((row['salary'] for row in mysql_rows), Decimal('0'))
+
+    # ---- MongoDB 派生库：总人数、薪资总和（聚合管道）、明细 ----
+    mongo_col = get_mongo_col()
+    mongo_rows = list(mongo_col.find(
+        {"is_deleted": {"$ne": 1}},
+        {"emp_no": 1, "name": 1, "salary": 1}
+    ))
+    mongo_map = {doc['_id']: doc for doc in mongo_rows}
+
+    agg = list(mongo_col.aggregate([
+        {"$match": {"is_deleted": {"$ne": 1}}},
+        {"$group": {
+            "_id": None,
+            "count": {"$sum": 1},
+            "total_salary": {"$sum": "$salary"},
+        }},
+    ]))
+    mongo_count = agg[0]['count'] if agg else 0
+    mongo_total = Decimal(str(round(agg[0]['total_salary'], 2))) if agg else Decimal('0')
+
+    # ---- 逐条比对，生成差异清单 ----
+    diffs = []
+    for emp_id, row in mysql_map.items():
+        doc = mongo_map.get(emp_id)
+        if doc is None:
+            diffs.append({
+                "type": "MongoDB 缺失",
+                "emp_no": row['emp_no'],
+                "name": row['name'],
+                "mysql_salary": row['salary'],
+                "mongo_salary": None,
+            })
+            continue
+        mongo_salary = Decimal(str(round(doc.get('salary') or 0, 2)))
+        if row['salary'] != mongo_salary:
+            diffs.append({
+                "type": "薪资不一致",
+                "emp_no": row['emp_no'],
+                "name": row['name'],
+                "mysql_salary": row['salary'],
+                "mongo_salary": mongo_salary,
+            })
+
+    for emp_id, doc in mongo_map.items():
+        if emp_id not in mysql_map:
+            diffs.append({
+                "type": "MySQL 缺失",
+                "emp_no": doc.get('emp_no') or '-',
+                "name": doc.get('name') or '-',
+                "mysql_salary": None,
+                "mongo_salary": Decimal(str(round(doc.get('salary') or 0, 2))),
+            })
+
+    consistent = (
+        mysql_count == mongo_count
+        and mysql_total == mongo_total
+        and not diffs
+    )
+
+    return render_template(
+        'reconcile.html',
+        current_user=session['name'],
+        consistent=consistent,
+        diffs=diffs,
+        mysql_count=mysql_count,
+        mongo_count=mongo_count,
+        mysql_total=mysql_total,
+        mongo_total=mongo_total,
+    )
+
+
 if __name__ == '__main__':
     # 启动前先同步一次，防止有遗留未处理的事件
     sync_to_mongo()
+    # debug=True：开发模式，代码改动后自动重载；端口 5000
     app.run(debug=True, port=5000)
