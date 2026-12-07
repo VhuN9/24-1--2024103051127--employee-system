@@ -177,14 +177,26 @@
         </header>
 
         <main class="card">
+            <!-- =================================================================
+                 F7 两库对账（由 app.reconcile 路由渲染）
+                 后端已完成：
+                   - mysql_count / mysql_total：MySQL 权威库未删除员工的人数与薪资总和；
+                   - mongo_count / mongo_total：MongoDB 派生库的聚合管道结果；
+                   - diffs：逐条比对产生的差异清单（MongoDB 缺失 / MySQL 缺失 / 薪资不一致）；
+                   - consistent：三项全部一致时为 True。
+                 前端只负责展示，不再做任何逻辑判断。
+                 ================================================================= -->
             <h1>MySQL 权威库 vs MongoDB 派生库</h1>
 
+            <!-- 顶部结果条：根据 consistent 显示「对账成功」或红色告警 -->
             {% if consistent %}
             <div class="alert ok">对账成功：两库的员工总数与薪资总和完全一致。</div>
             {% else %}
             <div class="alert bad">发现 {{ diffs|length }} 处差异，请查看下方差异清单。</div>
             {% endif %}
 
+            <!-- 汇总对比：只对比两项指标 —— 员工总数 / 薪资总和
+                 每项独立渲染「一致 / 不一致」，不受另一项影响 -->
             <h2>汇总对比</h2>
             <div class="table-wrap">
                 <table>
@@ -221,6 +233,9 @@
                 </table>
             </div>
 
+            <!-- 差异清单：逐条比对结果，每项包含
+                 type（MongoDB 缺失 / MySQL 缺失 / 薪资不一致）、
+                 emp_no、name、两边的薪资（None 时显示「—」） -->
             <h2>差异清单</h2>
             <div class="table-wrap">
                 <table>

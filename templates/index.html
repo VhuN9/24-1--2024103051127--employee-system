@@ -377,7 +377,12 @@
         </header>
 
         <main class="card">
-            <!-- 新增员工 -->
+            <!-- ================================================================
+                 新增员工表单
+                 method POST，提交到 /add_employee（对应 app.add_employee 路由）。
+                 字段：姓名 / 部门 / 职位 / 薪资 / 技能(弹性字段，逗号分隔)。
+                 工号 emp_no 不由前端填写，后端在 /add_employee 里自动生成。
+                 ================================================================= -->
             <section class="section">
                 <h2 class="section-title">
                     添加新员工
@@ -408,7 +413,12 @@
                 </form>
             </section>
 
-            <!-- 部门统计（MongoDB 聚合管道） -->
+            <!-- ================================================================
+                 部门统计（F6）
+                 后端在 app.index() 里通过 MongoDB 聚合管道一次性算出
+                 dept_stats（$match + $group $sum/$avg/$max + $sort），
+                 前端直接遍历渲染，不再做任何计算。
+                 ================================================================= -->
             <section class="section">
                 <h2 class="section-title">
                     部门统计
@@ -425,6 +435,7 @@
                             </tr>
                         </thead>
                         <tbody>
+                            <!-- dept_stats 每项：{_id: 部门名, count, avg_salary, max_salary} -->
                             {% for s in dept_stats %}
                             <tr>
                                 <td>{{ s._id or '未填写' }}</td>
@@ -442,13 +453,23 @@
                 </div>
             </section>
 
-            <!-- 员工列表 -->
+            <!-- ================================================================
+                 员工列表（F1 分页 + F5 软删除过滤）
+                 - 数据由 app.index() 从 MongoDB 派生库读取，只包含 is_deleted != 1 的文档；
+                 - 筛选下拉框：<form method="GET" action="/">，选中后 GET ?department=xx&page=N；
+                 - 每行两个操作：
+                     改薪 form  → POST /update_salary/<emp._id>（F4 改薪留痕）；
+                     删除 form → POST /delete_employee/<emp._id>（F5 软删除）；
+                 - 分页：app.index() 返回 page / total_pages / total / per_page，
+                   前端据此渲染上一页/下一页按钮。
+                 ================================================================= -->
             <section class="section">
                 <h2 class="section-title">
                     员工列表
                     <span class="badge">共 {{ total }} 人 · 数据来自 MongoDB</span>
                 </h2>
 
+                <!-- 部门筛选表单：GET /?department=xxx&page=n -->
                 <form class="filter-form" method="GET" action="/">
                     <select class="select" name="department">
                         <option value="">全部部门</option>
@@ -476,6 +497,9 @@
                             </tr>
                         </thead>
                         <tbody>
+                            <!-- employees 每项来自 MongoDB 文档：
+                                   _id (MySQL 自增 id，用于构造 /update_salary /delete_employee 路由)
+                                   emp_no, name, department, position, salary, skills, is_deleted -->
                             {% for emp in employees %}
                             <tr>
                                 <td>{{ emp.emp_no or '-' }}</td>
@@ -483,9 +507,12 @@
                                 <td>{{ emp.department }}</td>
                                 <td>{{ emp.position }}</td>
                                 <td>{{ '%.2f'|format(emp.salary or 0) }}</td>
+                                <!-- skills 是 MongoDB 弹性字段数组；join 失败时退化为空提示 -->
                                 <td>{{ emp.skills|join('、') if emp.skills else '—' }}</td>
                                 <td>
                                     <div class="row-actions">
+                                        <!-- F4 改薪：POST /update_salary/<MySQL 自增 id>
+                                             隐藏字段 department / page 让后端 redirect 时保留筛选状态 -->
                                         <form class="salary-form" method="POST" action="/update_salary/{{ emp._id }}">
                                             <input type="hidden" name="department" value="{{ department }}">
                                             <input type="hidden" name="page" value="{{ page }}">
@@ -493,6 +520,8 @@
                                                    value="{{ '%.2f'|format(emp.salary or 0) }}" required>
                                             <button class="btn-ghost" type="submit">修改</button>
                                         </form>
+                                        <!-- F5 软删除：POST /delete_employee/<MySQL 自增 id>
+                                             不物理删行，后端只置 is_deleted=1 + Outbox 同步 -->
                                         <form method="POST" action="/delete_employee/{{ emp._id }}"
                                               onsubmit="return confirm('确认删除该员工？');">
                                             <input type="hidden" name="department" value="{{ department }}">
@@ -511,6 +540,7 @@
                     </table>
                 </div>
 
+                <!-- 分页导航：根据 app.index() 返回的 page / total_pages 生成链接 -->
                 <div class="pagination">
                     <span>第 {{ page }} / {{ total_pages }} 页，每页 {{ per_page }} 条</span>
                     <div class="page-nav">
