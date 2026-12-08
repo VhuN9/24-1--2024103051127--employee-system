@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>回收站 - 员工管理系统</title>
+    <style>
+        /* ================= 基础与配色 ================= */
+        :root {
+            --bg: #f5f7fb;
+            --card: #ffffff;
+            --text: #1f2937;
+            --muted: #6b7280;
+            --border: #e5e7eb;
+            --primary: #2563eb;
+            --danger: #dc2626;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background: linear-gradient(135deg, #eef2ff 0%, #f8fafc 50%, #e0f2fe 100%);
+            font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+            color: var(--text);
+            display: flex;
+            justify-content: center;
+            padding: 40px 16px;
+        }
+        .page { width: 100%; max-width: 1180px; }
+
+        /* ================= 顶部栏 ================= */
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 20px;
+            font-weight: 700;
+        }
+        .brand-logo {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            background: linear-gradient(135deg, #2563eb, #0ea5e9);
+            color: #fff;
+            font-size: 13px;
+            letter-spacing: .5px;
+        }
+        .top-actions { display: flex; align-items: center; gap: 12px; }
+        .link-btn {
+            padding: 8px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: #fff;
+            color: var(--text);
+            text-decoration: none;
+            font-size: 14px;
+        }
+        .link-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+        /* ================= 卡片与表格 ================= */
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            box-shadow: 0 10px 30px rgba(30, 64, 175, .08);
+            padding: 24px;
+        }
+        .card h2 { margin: 0 0 6px; font-size: 18px; }
+        .hint { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 14px;
+        }
+        th, td {
+            padding: 11px 12px;
+            border-bottom: 1px solid var(--border);
+            text-align: left;
+            white-space: nowrap;
+        }
+        thead th {
+            background: #f8fafc;
+            color: var(--muted);
+            font-weight: 600;
+            border-top: 1px solid var(--border);
+        }
+        tbody tr:nth-child(even) { background: #fbfcfe; }
+        tbody tr:hover { background: #eff6ff; }
+        .empty { text-align: center; color: var(--muted); padding: 28px; }
+
+        /* ================= 恢复按钮 ================= */
+        .btn-restore {
+            padding: 7px 14px;
+            border: none;
+            border-radius: 8px;
+            background: var(--primary);
+            color: #fff;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        .btn-restore:hover { background: #1d4ed8; }
+
+        /* 表格外的表单不占位，便于按钮内联 */
+        .inline-form { display: inline; }
+    </style>
+</head>
+<body>
+    <div class="page">
+        <header class="topbar">
+            <div class="brand">
+                <span class="brand-logo">EMS</span>
+                员工管理系统
+            </div>
+            <div class="top-actions">
+                <!-- 返回正常员工列表 -->
+                <a class="link-btn" href="/">返回员工列表</a>
+                <a class="link-btn" href="/reconcile">两库对账</a>
+            </div>
+        </header>
+
+        <section class="card">
+            <h2>回收站</h2>
+            <p class="hint">以下员工只是被软删除（is_deleted=1），数据仍保留在库中，点击「恢复」即可重新回到员工列表。</p>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>工号</th>
+                        <th>姓名</th>
+                        <th>部门</th>
+                        <th>职位</th>
+                        <th>薪资</th>
+                        <th>技能</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <!-- employees 来自 MongoDB 中 is_deleted=1 的文档，_id 即 MySQL 自增 id -->
+                    {% for e in employees %}
+                    <tr>
+                        <td>{{ e.emp_no }}</td>
+                        <td>{{ e.name }}</td>
+                        <td>{{ e.department }}</td>
+                        <td>{{ e.position }}</td>
+                        <td>{{ '%.2f'|format(e.salary or 0) }}</td>
+                        <td>{{ e.skills|join('、') if e.skills else '—' }}</td>
+                        <td>
+                            <!-- 恢复操作：POST 到 /restore_employee/<id>，与删除逻辑对称 -->
+                            <form class="inline-form" method="POST" action="/restore_employee/{{ e._id }}">
+                                <button class="btn-restore" type="submit">恢复</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% else %}
+                    <tr>
+                        <td class="empty" colspan="7">回收站为空，没有已删除的员工。</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </section>
+    </div>
+</body>
+</html>
