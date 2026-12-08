@@ -6,3 +6,4 @@ __pycache__/
 *.log
 *.rdb
 .DS_Store
+docs/验收截图汇总.docx
