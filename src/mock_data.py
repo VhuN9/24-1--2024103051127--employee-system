@@ -94,12 +94,14 @@ def run(count: int, clear_first: bool):
     with conn.cursor() as cur:
         for batch_start in range(0, count, BATCH_SIZE):
             batch_end = min(batch_start + BATCH_SIZE, count)
-            emp_batch, emp_nos = [], []
+            emp_batch, emp_nos, payload_cache = [], [], {}
 
             for seq in range(batch_start, batch_end):
-                values, _ = generate_row(seq)
+                # 只生成一次，确保 MySQL 行与 outbox payload 使用同一份随机薪资
+                values, payload = generate_row(seq)
                 emp_batch.append(values)
                 emp_nos.append(values[0])   # emp_no 用于后续回查自增 id
+                payload_cache[seq] = payload
 
             # 1. 批量写 employees，自增 id 由 DB 生成
             cur.executemany(emp_sql, emp_batch)
@@ -116,7 +118,7 @@ def run(count: int, clear_first: bool):
             # 3. 组装 outbox payload（补上 DB 生成的 id），再批量写 outbox
             obx_batch = []
             for seq in range(batch_start, batch_end):
-                _, payload = generate_row(seq)
+                payload = payload_cache[seq]
                 payload["id"] = id_map[payload["emp_no"]]
                 obx_batch.append(
                     ("CREATE_EMPLOYEE", json.dumps(payload, ensure_ascii=False), "PENDING")
